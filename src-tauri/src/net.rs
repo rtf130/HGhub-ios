@@ -465,7 +465,7 @@ fn edge_redirect_target(
 }
 
 /// 业务请求：走边缘信封。
-pub async fn edge(
+pub async fn relay_api(
     origin: &str,
     method: &str,
     path: &str,
@@ -613,6 +613,109 @@ pub async fn edge(
     }
 }
 
+/// 直连业务接口（不再经过 `/api/edge/request` 中继）。
+///
+/// 2026-12：上游把中继接口停了（POST /api/edge/request → 503 `接口已停用`），
+/// 但各个业务接口本身仍然正常，所以直接按 method/path/body 请求上游。
+async fn direct_api(
+    origin: &str,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    token: Option<&str>,
+) -> Result<Value, String> {
+    let cur = normalize_base(origin).ok_or("业务请求必须使用安全 HTTPS 线路")?;
+    if network_policy::strict_security()
+        && (token.is_some()
+            || matches!(
+                path,
+                "/api/account/loginByPassword" | "/api/account/registerByPassword"
+            ))
+        && !trusted_auth_origin(&cur)
+    {
+        return Err("镜像线路仅供游客浏览；登录/注册请切换到固定线路".into());
+    }
+
+    let referer = format!("{cur}/");
+    let mut next = network_policy::parse_target(&format!("{cur}{path}"))?;
+    for _hop in 0..=5 {
+        let (target, client) = client_for(next.as_str()).await?;
+        let m = method.to_ascii_uppercase();
+        let mut req = match m.as_str() {
+            "GET" => client.get(target.clone()),
+            "POST" => client.post(target.clone()),
+            "PUT" => client.put(target.clone()),
+            "DELETE" => client.delete(target.clone()),
+            other => client.request(
+                other.parse().map_err(|_| "不支持的请求方法".to_string())?,
+                target.clone(),
+            ),
+        };
+        req = req.header("Accept", "application/json").header("Referer", &referer);
+        if let Some(t) = token.filter(|t| !t.is_empty()) {
+            req = req.header("Authorization", format!("Bearer {t}"));
+        }
+        if let Some(b) = body {
+            req = req.json(b);
+        }
+        let resp = req.send().await.map_err(|e| err_text(&e))?;
+        let status = resp.status();
+        if status.is_redirection() {
+            let location = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|h| h.to_str().ok())
+                .ok_or("重定向缺少有效 Location")?;
+            next = next.join(location).map_err(|_| "重定向地址无效".to_string())?;
+            continue;
+        }
+        let text = resp.text().await.map_err(|e| err_text(&e))?;
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            return Err("401".to_string());
+        }
+        if !status.is_success() {
+            return Err(format!(
+                "HTTP {status}: {}",
+                text.chars().take(160).collect::<String>()
+            ));
+        }
+        if text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("{e}: {}", text.chars().take(160).collect::<String>()))?;
+        if value.is_null() {
+            return Ok(Value::Null);
+        }
+        if value.get("status").and_then(|v| v.as_i64()) == Some(1) {
+            return Ok(value.get("data").cloned().unwrap_or(Value::Null));
+        }
+        return Err(value
+            .get("msg")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("接口返回失败")
+            .to_string());
+    }
+    Err("重定向次数超过限制".into())
+}
+
+/// 业务请求入口：优先直连；只有在上游明确返回「接口已停用」时才回退到旧中继。
+pub async fn edge(
+    origin: &str,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    token: Option<&str>,
+) -> Result<Value, String> {
+    match direct_api(origin, method, path, body.as_ref(), token).await {
+        Ok(v) => Ok(v),
+        Err(e) if e.contains("接口已停用") || e.contains("503") => {
+            relay_api(origin, method, path, body, token).await
+        }
+        Err(e) => Err(e),
+    }
+}
 /// 拉原始字节（图片 / m3u8 / 分片）。
 pub async fn fetch_bytes(url: &str) -> Result<(Option<String>, Vec<u8>), String> {
     static NEXT_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
